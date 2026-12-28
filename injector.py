@@ -6,9 +6,8 @@
     python injector.py --remove       # 移除注入（恢复原状）
     python injector.py --dist <dir>   # 手动指定 dist 目录
 
-写入产物：
-    <dist>/store-purifier.js     前端注入脚本（从本插件 web/ 同步）
-    <dist>/index.html                 追加 <script src="/store-purifier.js" defer></script>
+宿主注册成功时自动入口指向插件 web/；旧宿主或独立运行时使用根路径。
+手工入口保留原标签；引用根路径时仍需核验并同步 <dist>/store-purifier.js。
 
 为什么改 dist 也能立即生效（且不需重启）：
   - webui/routes/auth.py 的 serve_spa() 每次请求都重新读 dist/index.html 并带 no-cache 头；
@@ -30,15 +29,20 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sys
 import threading
 import time
 import uuid
+from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
+from urllib.parse import urlsplit
 
 SCRIPT_NAME = "store-purifier.js"
+WEB_DIR = "web"
+STATIC_PATH = "/" + WEB_DIR
+HOSTED_SCRIPT = f"/static/plugin/kira-ai-plugin-store-purifier{STATIC_PATH}/{SCRIPT_NAME}"
 MARK_START = "<!-- store-purifier:start -->"
 MARK_END = "<!-- store-purifier:end -->"
 
@@ -48,6 +52,26 @@ LEGACY_SCRIPT_NAMES = ("kira-not-interested.js",)
 LEGACY_MARK_START = "<!-- kira-not-interested:start -->"
 LEGACY_MARK_END = "<!-- kira-not-interested:end -->"
 
+# 已核实的历史原件（CRLF）。2.x 没有可核实的原件，保留未知文件而非猜测。
+_HISTORICAL_SHA256 = {
+    SCRIPT_NAME: {
+        "c7d71a1aedc510ff4c99e22d5965c956af79f7e1052ed913713d996c0bbc4583",
+        "081425581137d03a7c01ba10261ec81c682758291e2fe588161bb693225c8029",
+        "f4698e39f745e28be9f19bbe53f384a5c403c035c59b042de33713e2284e4d9a",
+        "08405fe782070f9ea6199ce82ae8914fafd25fbf5e119235c9e1b64ccd0ec710",
+        "2f9ab6a231775f655674ffbcee36e9795be2407fb704639c21ed76fac706de0d",
+        "4b6ba48acf1a4ad9eed7f1acb5d4aa266972fd83b2da1eb0d02e1b97d0f75958",
+        "6be121ec430b175713e6ef41d0f240131dadf01e5616e2abae41fdb3c6c22447",
+        "0410292298e88214fd25451dbb557b3f73f17b0514180ceed6a00924fbcaddd2",
+        "cf1cb067bd8499024f5a2b12f2a0bc7880367a3be7f259e2cfc17dc117bcbb4e",
+        "f4a43a0e8182f1940b976bdf8aac5049976930206bb3502020f4f295798fd725",
+        "c30ae89047d288036df856e8bce9d821b5d315d55150f019cf968f0309dd44ba",
+        "624db41b13761d613e368f04213128742bac350ee55ec6248ec02dae193c895c",
+        "8d2fe8b603a0beeca4fe3fa6a66ce0fd4190abf267c5d95713d3fb82388b572c",
+        "522fab5c8ce84f97f8ad6bb3b3fb92998011b53f951d18ed20350ce484d03ed6",
+    },
+}
+
 # 脚本 URL 上带版本号：浏览器对同名静态文件会走启发式缓存，
 # 版本一变 URL 就变，用户强刷一次之后永远不会再吃到旧脚本。
 # 兼容单双引号、任意空白与「=」两侧无空格（压缩过的脚本），但只认形如 1.2.3 的值，
@@ -56,7 +80,7 @@ _VERSION_RE = re.compile(r"version\s*:\s*[\"']([0-9][0-9A-Za-z.+-]{0,31})[\"']")
 _ASSIGN_RE = re.compile(r"__storePurifier\s*=\s*\{", re.S)
 
 PLUGIN_DIR = Path(__file__).resolve().parent
-SOURCE_SCRIPT = PLUGIN_DIR / "web" / SCRIPT_NAME
+SOURCE_SCRIPT = PLUGIN_DIR / WEB_DIR / SCRIPT_NAME
 BACKUP_DIR = PLUGIN_DIR / "backup"
 # 插件商店源文件：由 manifest.json 生成，不手改
 STORE_FILE = PLUGIN_DIR / "store.json"
@@ -67,36 +91,17 @@ STORE_FILE = PLUGIN_DIR / "store.json"
 # 或 sync 落在 remove 之后（禁用后功能还在）。把两个操作串行化即可。
 _IO_LOCK = threading.Lock()
 
-def _block_re(mark_start: str, mark_end: str) -> re.Pattern:
-    """完整块：起止标记 + 中间内容。中间内容另做「像不像我们写的」校验（见 _block_inner_ok），
-    避免人为把两个标记放到文件首尾时把中间的整篇 HTML 当成注入块删掉。
-    """
-    return re.compile(
-        r"[ \t]*" + re.escape(mark_start) + r"((?:(?!" + re.escape(mark_end) + r").)*?)" + re.escape(mark_end) + r"[ \t]*\r?\n?",
-        re.S,
-    )
 
-
-def _stray_re(mark_start: str, mark_end: str, script_name: str) -> re.Pattern:
-    """残缺标记（只有 start / 只有 end / 两个顺序颠倒）：连同紧随其后的那条 script 一起删。
-
-    只删标记行会把孤立的 <script> 留在页面里，remove() 再也清不掉。
-    """
-    return re.compile(
-        # 标记后的 [^\n<]* 在遇到 "<" 处停下：标记与真实内容挤在同一行时（人为造出的
-        # <p>a</p> <!-- start --><p>REAL</p>），不应该把 <p>REAL</p> 一起删掉。
-        r"[ \t]*(?:" + re.escape(mark_start) + r"|" + re.escape(mark_end) + r")[^\n<]*\r?\n?"
-        r"(?:[ \t]*<script\b[^>]*" + re.escape(script_name) + r"[^>]*>[ \t]*</script>[ \t]*(?:\r?\n)?)?",
-        re.I,
-    )
-
-
-_BLOCK_RE = _block_re(MARK_START, MARK_END)
-_STRAY_RE = _stray_re(MARK_START, MARK_END, SCRIPT_NAME)
-_LEGACY_BLOCK_RE = _block_re(LEGACY_MARK_START, LEGACY_MARK_END)
-_LEGACY_STRAY_RE = _stray_re(LEGACY_MARK_START, LEGACY_MARK_END, LEGACY_SCRIPT_NAMES[0])
-_HEAD_RE = re.compile(r"[ \t]*</head\s*>", re.I)
-_BODY_RE = re.compile(r"[ \t]*<body(?:\s[^>]*)?>", re.I)
+_ENTRY_PATHS = ("/" + SCRIPT_NAME, HOSTED_SCRIPT)
+_MARK_PAIRS = {
+    MARK_START: (MARK_END, _ENTRY_PATHS),
+    LEGACY_MARK_START: (LEGACY_MARK_END, ("/" + LEGACY_SCRIPT_NAMES[0],)),
+}
+_MARKS = (MARK_START, MARK_END, LEGACY_MARK_START, LEGACY_MARK_END)
+_SCRIPT_END = re.compile(r"\s*</script\s*>\s*", re.I)
+_SPACE = re.compile(r"\s*")
+_LINE_END = re.compile(r"[ \t]*\r?\n")
+_ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 
 
 def _safe_version(value: str) -> str:
@@ -178,24 +183,20 @@ def _script_version(data: bytes) -> str:
     return _safe_version(found.group(1)) if found else ""
 
 
-def make_snippet(version: str = "") -> str:
+def make_snippet(version: str = "", *, hosted: bool = False) -> str:
     """生成要插进 </head> 前的注入块（起止标记 + 带版本号的 script 标签）。"""
+    url = HOSTED_SCRIPT if hosted else "/" + SCRIPT_NAME
     safe = _safe_version(version)
     query = ("?v=" + safe) if safe else ""
     return (
         "    " + MARK_START + "\n"
-        '    <script src="/' + SCRIPT_NAME + query + '" defer></script>\n'
+        '    <script src="' + url + query + '" defer></script>\n'
         "    " + MARK_END + "\n"
     )
 
 
-def _block_inner_ok(inner: str, script_name: str = SCRIPT_NAME) -> bool:
-    """判断两个标记之间的内容确实是我们的注入块，而不是被人为跨接的一大段 HTML。"""
-    return len(inner) <= 1000 and script_name in inner and "<!--" not in inner
-
-
 def _count_blocks(html: str) -> int:
-    return sum(1 for match in _BLOCK_RE.finditer(html) if _block_inner_ok(match.group(1)))
+    return sum(mark == MARK_START for _, _, mark in _marker_spans(html))
 
 
 def find_dist_dir() -> Optional[Path]:
@@ -243,12 +244,13 @@ def _clean_stale_tmp(path: Path) -> None:
 
 
 def _same_stat(path: Path, st: os.stat_result) -> bool:
-    """path 的 mtime/size 是否仍等于 st（读不到就算变了，调用方会跳过这一轮）。"""
+    """即使大小和时间相同，整包替换后的文件也不能视作刚读过的原件。"""
     try:
         now = path.stat()
     except OSError:
         return False
-    return (now.st_mtime_ns, now.st_size) == (st.st_mtime_ns, st.st_size)
+    return (os.path.samestat(now, st) and now.st_mtime_ns == st.st_mtime_ns
+            and now.st_size == st.st_size)
 
 
 def _write_bytes(path: Path, data: bytes, verify: Optional[Callable[[], bool]] = None) -> bool:
@@ -275,12 +277,12 @@ def _write_bytes(path: Path, data: bytes, verify: Optional[Callable[[], bool]] =
     except OSError:
         _drop_quietly(tmp)
         raise
-    if verify is not None and not verify():
-        _drop_quietly(tmp)
-        return False
     last: Optional[OSError] = None
     for _ in range(5):
         try:
+            if verify is not None and not verify():
+                _drop_quietly(tmp)
+                return False
             os.replace(tmp, path)
             return True
         except OSError as exc:
@@ -321,8 +323,10 @@ def _load_index(index: Path) -> Tuple[str, os.stat_result, bool]:
     读失败抛 OSError、非 UTF-8 抛 ValueError —— sync 和 remove 对这两种情况的报告文案
     不一样，翻成哪种措辞交给调用方。
     """
-    raw = index.read_bytes()
     st = index.stat()
+    raw = index.read_bytes()
+    if not _same_stat(index, st):
+        raise OSError("index.html changed during read; skipped this round")
     html = _decode_index(raw)
     if html is None:
         raise ValueError("index.html is not valid UTF-8")
@@ -340,176 +344,484 @@ def _backup_target(dist: Path) -> Path:
     return BACKUP_DIR / ("index.%s.orig" % key)
 
 
-def _backup_index(index: Path, html: str, report: Dict[str, object]) -> None:
-    """在官方原版 index.html 上留底，便于人工回滚。
-
-    只在文件里没有我们的标记时才刷新备份：那说明它是官方刚写下来的原版，
-    包括官方升级整包覆盖之后（此时旧备份已经过期，不刷新会误导回滚）。
-
-    判据是「任一标记存在」而不是 is_injected()：文件里只残留一个 START 标记时，
-    它已经不再是原版，拿它覆盖备份等于把脏文件存成"官方原版"，回滚就回不去了。
-    """
-    if _has_any_mark(html):
+def _backup_index(index: Path, page: _ScriptRefs, crlf: bool, report: Dict[str, object]) -> None:
+    """只备份通过结构校验的原页。脚本文字示例不是注入标记；已注入页不是原版。"""
+    if page.marks:
+        if any(mark is None for _, _, mark in _marker_spans(page.html, page)):
+            report.setdefault("script_warnings", []).append("index.html 含残缺注入标记，已跳过原页备份")
         return
     try:
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         target = _backup_target(index.parent)
-        stale = False
-        if target.exists():
-            try:
-                old = _decode_index(target.read_bytes())
-            except OSError:
-                old = None
-            stale = old != html
-        if not target.exists() or stale:
-            shutil.copyfile(index, target)
+        # Back up the validated snapshot, not whatever now occupies the index path.
+        original = _encode_index(page.html, crlf)
+        if not target.is_file() or target.read_bytes() != original:
+            _write_bytes(target, original)
         report["backup"] = str(target)
     except OSError as exc:
         # 备份失败不该拦住注入，但必须让调用方看得见（否则用户以为有备份）
         report["backup_error"] = str(exc)
 
 
-def _has_any_mark(html: str) -> bool:
-    """文件里是否残留任意一代标记（含只剩一半的残缺标记）。"""
-    return any(m in html for m in (MARK_START, MARK_END, LEGACY_MARK_START, LEGACY_MARK_END))
+def _script_record(target: Path) -> Path:
+    """只记录本插件实际写出的内容；不同 dist 不能互相授权。"""
+    key = hashlib.sha256(os.fsencode(os.path.normcase(target.absolute()))).hexdigest()
+    return BACKUP_DIR / f"{target.name}.{key}.sha256"
 
 
-def _has_legacy_mark(html: str) -> bool:
-    """是否还留着 2.x 旧标记。
+def _is_plugin_script(path: Path) -> bool:
+    """赋值、文件名、页面标记都不能证明归属。只核对整个文件，不缓存 stat。"""
+    if path.is_symlink() or not path.is_file():
+        return False
+    st = path.stat()
+    data = path.read_bytes()
+    return (_matches_script(path, data) and not path.is_symlink()
+            and _same_stat(path, st))
 
-    sync 的 already 短路必须看它：页面上"新块已是最新"和"旧块还在"能同时成立，
-    只看当前标记就会直接放行，旧块永远留在文档里（页面白多一个 404 请求）。
-    """
-    return LEGACY_MARK_START in html or LEGACY_MARK_END in html
+
+def _matches_script(path: Path, data: bytes) -> bool:
+    digest = hashlib.sha256(data).hexdigest()
+    known = _HISTORICAL_SHA256.get(path.name, ())
+    if digest in known or (known and b"\r" not in data and
+                           hashlib.sha256(data.replace(b"\n", b"\r\n")).hexdigest() in known):
+        return True
+    if path.name != SCRIPT_NAME:
+        return False
+    if SOURCE_SCRIPT.is_file() and SOURCE_SCRIPT.stat().st_size == len(data) and SOURCE_SCRIPT.read_bytes() == data:
+        return True
+    record = _script_record(path)
+    try:
+        return not record.is_symlink() and record.read_bytes() == digest.encode("ascii")
+    except OSError:
+        return False
 
 
-def _drop_legacy_scripts(dist: Path, html: str, report: Dict[str, object]) -> None:
-    """删掉 dist 里已经没人引用的 2.x 旧脚本文件。
+def _remove_owned(path: Path, report: dict, page_stat: Optional[os.stat_result]) -> bool:
+    if not _is_plugin_script(path):
+        report.setdefault("script_warnings", []).append(f"无法确认归属，已保留 {path.name}")
+        return False
+    # 核验副本时网页可能已更新，之前的“无人引用”结论随之失效。
+    index = path.parent / "index.html"
+    changed = os.path.lexists(index) if page_stat is None else not _same_stat(index, page_stat)
+    if changed:
+        report.setdefault("script_warnings", []).append(f"网页已变化，已保留 {path.name}")
+        return False
+    path.unlink()
+    return True
 
-    改名后 sync 会剥掉旧块，剥完旧脚本就没人引用了；不删它会一直躺在 dist 根目录，
-    既占着那个 URL，也让下次排查多一个迷惑项（README 承诺升级时一并清理）。
-    文档里仍出现旧脚本名（有人手动挂过）就不动。
-    """
+
+def _sync_root_script(target: Path, data: bytes, report: Dict[str, object]) -> None:
+    # A marker in index.html says nothing about the current owner of this file.
+    def replaceable() -> bool:
+        return not target.is_symlink() and (not target.exists() or _is_plugin_script(target))
+
+    try:
+        if (
+            not target.is_symlink()
+            and target.is_file()
+            and target.stat().st_size == len(data)
+            and target.read_bytes() == data
+        ):
+            return
+        if not replaceable() or not _write_bytes(target, data, verify=replaceable):
+            report["error"] = "refusing to replace unrelated script: %s" % target
+            return
+        report["script_written"] = True
+    except OSError as exc:
+        report["error"] = "write script failed: %s" % exc
+        return
+    try:
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        _write_bytes(_script_record(target), hashlib.sha256(data).hexdigest().encode("ascii"))
+    except OSError as exc:
+        report.setdefault("script_warnings", []).append(f"写入脚本副本摘要失败: {exc}")
+
+
+def _drop_legacy_scripts(dist: Path, page: _ScriptRefs, report: Dict[str, object]) -> None:
+    """只有新入口已就绪且无人引用时，才清理 2.x 文件及旧版根目录副本。"""
+    names = LEGACY_SCRIPT_NAMES
+    if report["hosted"]:
+        names += (SCRIPT_NAME,)
     dropped = []
-    for name in LEGACY_SCRIPT_NAMES:
-        if name in html:
+    for name in names:
+        if name in page.keep:
             continue
         stale = dist / name
         try:
-            if stale.is_file():
-                stale.unlink()
+            if not stale.is_file():
+                continue
+            # 官方整包更新可能已替换 dist，不能依据旧页面删新目录中的文件。
+            html, page_stat, _ = _load_index(dist / "index.html")
+            if html != page.html:
+                break
+            if _remove_owned(stale, report, page_stat):
                 dropped.append(name)
-        except OSError:
+        except (OSError, ValueError):
             continue
     if dropped:
         report["legacy_script_removed"] = dropped
 
 
-def _strip_injection(html: str) -> str:
-    """摘掉注入块与任何残缺标记（当前标记与 2.x 旧标记各剥一遍）。
-
-    标准文档上与原文件逐字节一致；旧标记也要剥，否则改名后旧块会永远留在页面上。
-    两套标记走同一段逻辑，再加一代旧名时只要往下面的元组里补一行。
-    """
-    for block_re, stray_re, script_name in (
-        (_BLOCK_RE, _STRAY_RE, SCRIPT_NAME),
-        (_LEGACY_BLOCK_RE, _LEGACY_STRAY_RE, LEGACY_SCRIPT_NAMES[0]),
-    ):
-        # 默认参数绑定，避免闭包在循环里共享同一个 script_name
-        html = block_re.sub(
-            lambda match, name=script_name: "" if _block_inner_ok(match.group(1), name) else match.group(0),
-            html,
-        )
-        html = stray_re.sub("", html)
-    return html
-
-
-def _comment_spans(html: str):
-    """HTML 注释的 [start, end) 区间。
-
-    注释里的 </head>、<body> 不是真标签：正则若照单全收，注入块会被塞进注释内部，
-    页面看起来"已注入"，脚本却永远不会加载，下一轮又因为块已存在而短路。
-    """
-    spans = []
-    pos = 0
-    while True:
-        start = html.find("<!--", pos)
-        if start < 0:
-            break
-        end = html.find("-->", start + 4)
-        if end < 0:
-            spans.append((start, len(html)))
-            break
-        spans.append((start, end + 3))
-        pos = end + 3
-    return spans
+def _marker_spans(html: str, page: Optional[_ScriptRefs] = None):
+    """返回可摘除区间和完整块的起始标记；孤标只摘自己，第三项为 None。"""
+    if not any(mark in html for mark in _MARKS):
+        return
+    if page is None:
+        page = _ScriptRefs(html)
+    if page.error:
+        return
+    end = 0
+    for pos, mark in page.marks.items():
+        if pos < end:
+            continue
+        end = pos + len(mark)
+        complete = False
+        if mark in _MARK_PAIRS:
+            closing, urls = _MARK_PAIRS[mark]
+            tag_pos = _SPACE.match(html, end).end()
+            url, close_pos = page.generated.get(tag_pos, (None, None))
+            if url in urls and page.marks.get(close_pos) == closing:
+                end = close_pos + len(closing)
+                complete = True
+        # 与别的标签同行的孤标只能摘自己，不能连带删缩进或换行。
+        start = html.rfind("\n", 0, pos) + 1
+        newline = _LINE_END.match(html, end)
+        inline = bool(html[start:pos].strip(" \t"))
+        if not complete and (inline or not newline):
+            start = pos
+        else:
+            if inline:
+                start = pos - 4 if html.startswith("    ", pos - 4) else pos
+            if newline:
+                end = newline.end()
+        yield start, end, mark if complete else None
 
 
-def _in_spans(spans, pos: int) -> bool:
-    for start, end in spans:
-        if start <= pos < end:
-            return True
-        if start > pos:
-            break
-    return False
+def _strip_injection(html: str, page: Optional[_ScriptRefs] = None) -> str:
+    parts = []
+    cursor = 0
+    for start, end, _ in _marker_spans(html, page):
+        parts.append(html[cursor:start])
+        cursor = end
+    return "".join(parts) + html[cursor:]
 
 
-def _insert_snippet(html: str, snippet: str) -> str:
+def _insert_snippet(page: _ScriptRefs, snippet: str) -> str:
     """把注入块插到 </head> 之前；没有 head 的残缺页面另行安置。
 
     优先级：</head> 前 → <body> 前 → 文件末尾。绝不能插到文件最前面，
     否则 <!doctype html> 不再是首行，浏览器会退到怪异模式（quirks mode），
     整个 WebUI 的布局都会变。
     """
-    comments = _comment_spans(html)
-    for match in _HEAD_RE.finditer(html):
-        before = html[: match.start()]
-        # head 里的内联脚本如果写了字面量 "</head>"，正则会把块插进 JS 字符串里，
-        # 页面脚本当场语法错误 —— 跳过落在 <script>…</script> 内部的命中（标签大小写不敏感）。
-        lowered = before.lower()
-        if lowered.rfind("<script") > lowered.rfind("</script>"):
-            continue
-        if _in_spans(comments, match.start()):
-            continue
-        return before + snippet + match.group(0) + html[match.end():]
-    for match in _BODY_RE.finditer(html):
-        if _in_spans(comments, match.start()):
-            continue
-        return html[: match.start()] + snippet + html[match.start():]
-    # 末尾追加不补换行：snippet 自带行首缩进，摘除时正则的 [ \t]* 会把缩进一起吃掉，
-    # 这样「没有 head/body 的残缺文件」也能逐字节还原。
-    # 已知边界：原文若以空格/制表符结尾，这批空白会和 snippet 的缩进连成一片被一并摘除，
-    # remove 后比原文少几个空白字节。真实 index.html 以 </html>\n 结尾，不会走到这里。
-    return html + snippet
+    html = page.html
+    pos = page.head_end if page.head_end is not None else page.body_start
+    # Keep original indentation on the host side of the block, even at EOF.
+    before = html[:pos].rstrip(" \t")
+    return before + snippet + html[len(before):]
+
+
+def _decode_unreserved(text: str) -> str:
+    # Decode once. Never turn escaped separators, percent signs or non-ASCII bytes into syntax.
+    def decode(match: re.Match) -> str:
+        char = chr(int(match[1], 16))
+        if char.isascii() and (char.isalnum() or char in "-._~"):
+            return char
+        return match[0]
+
+    return _ESCAPE.sub(decode, text)
+
+
+_JS_MIME = re.compile(
+    r"(?:application|text)/(?:x-)?(?:java|ecma)script|text/(?:javascript1\.[0-5]|jscript|livescript)"
+)
+
+
+_URL_TRIM = "".join(map(chr, range(33)))
+_SCHEME = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*:")
+
+
+def _url_text(value: str) -> str:
+    # 浏览器会忽略首尾 C0/空格及 URL 内的制表与换行；属性内的字符引用已由 HTMLParser 解码。
+    return value.strip(_URL_TRIM).replace("\t", "").replace("\n", "").replace("\r", "")
+
+
+def _resolve_path(base: str, value: str) -> str:
+    """只处理路径：空段占一层，不能像 urljoin 那样折叠，也不能重新解释为主机。"""
+    path = _decode_unreserved(value.partition("?")[0].partition("#")[0])
+    if not path:
+        return base
+    if not path.startswith("/"):
+        path = base.rpartition("/")[0] + "/" + path
+    parts = []
+    for part in path[1:].split("/"):
+        if part == "..":
+            if parts:
+                parts.pop()
+        elif part != ".":
+            parts.append(part)
+    # 最后的 . 或 .. 指向目录，供后续相对 src 继续解析。
+    if path.endswith(("/.", "/..")):
+        parts.append("")
+    return "/" + "/".join(parts)
+
+
+def _local_path(base: str, value: str) -> Optional[str]:
+    """只把没有协议、主机或歧义分隔符的路径当作本站路径。"""
+    value = value.partition("?")[0].partition("#")[0]
+    if value.startswith("//") or "\\" in value or _SCHEME.match(value):
+        return None
+    return _resolve_path(base, value)
+
+
+def _kept_scripts(text: str, dist: Optional[Path]) -> set[str]:
+    """模板和非执行脚本也可能使用副本。大小写别名只保留已核实的同一文件。"""
+    keep = set()
+    for name in (*LEGACY_SCRIPT_NAMES, SCRIPT_NAME):
+        if name in text:
+            keep.add(name)
+        elif dist is not None:
+            for alias in set(re.findall(re.escape(name), text, re.ASCII | re.IGNORECASE)):
+                try:
+                    if (dist / alias).samefile(dist / name):
+                        keep.add(name)
+                        break
+                except FileNotFoundError:
+                    continue
+    return keep
+
+
+def _root_entry(path: Optional[str], dist: Optional[Path]) -> bool:
+    """只对已存在的同一根文件接受大小写别名；托管路由和其它路径仍严格匹配。"""
+    if path == "/" + SCRIPT_NAME:
+        return True
+    if dist is None or not path or not path.isascii() or path.lower() != "/" + SCRIPT_NAME:
+        return False
+    try:
+        return (dist / path[1:]).samefile(dist / SCRIPT_NAME)
+    except FileNotFoundError:
+        # 大小写不敏感的路径上，创建根副本可能使原先无效的手工入口同时生效。
+        if os.path.normcase(path[1:]) == SCRIPT_NAME and not os.path.lexists(dist / SCRIPT_NAME):
+            raise
+        return False
+
+
+def _uncertain_entry(base: str, src: str, dist: Optional[Path] = None) -> bool:
+    """不知道部署域名。带主机的目标路径只能阻止重复注入，不能授权接管文件。"""
+    value = src.replace("\\", "/")
+    scheme = _SCHEME.match(value)
+    if scheme:
+        value = value[scheme.end():]
+    if value.startswith("//"):
+        value = urlsplit("//" + value.lstrip("/")).path
+        base = "/"
+    elif scheme and scheme[0].lower() not in ("http:", "https:"):
+        return False
+    path = _resolve_path(base, value)
+    return path == HOSTED_SCRIPT or _root_entry(path, dist)
+
+
+_STRUCTURE_ERROR = "index.html 结构不完整，无法安全修改页面或清理脚本"
+
+
+class _ScriptRefs(HTMLParser):
+    """识别真实 HTML 标记和可执行引用，不处理内联 JS、注释或模板里的同名文本。"""
+
+    # Older Python versions only treat <script> and <style> as raw text.
+    CDATA_CONTENT_ELEMENTS = (
+        "script", "style", "textarea", "title", "iframe", "noembed", "noframes", "xmp", "noscript",
+    )
+
+    def __init__(self, html: str, dist: Optional[Path] = None):
+        super().__init__()
+        self.html = html
+        self.dist = dist
+        self._lines = [0] + [m.end() for m in re.finditer("\n", html)]
+        self._base = "/"
+        self._has_base = False
+        self._templates = 0
+        self._svg_context = []
+        self._raw_tag = None
+        self._example_script = False
+        self._example_marks = 0
+        self.error = None
+        self.head_end = self.body_start = None
+        self.root_count = 0
+        self.hosted_tags = []
+        self.marks = {}
+        self.generated = {}
+        self.keep = set()
+        try:
+            self.feed(html)
+            # close() can reinterpret incomplete markup as ordinary text.
+            if self._templates or self._svg_context or self._raw_tag or self.rawdata.startswith("<"):
+                self.error = _STRUCTURE_ERROR
+            self.close()
+            self.keep.update(_kept_scripts(self._reference_text(), dist))
+        except OSError:
+            self.error = "无法确认根目录脚本是否为同一文件，已跳过注入和清理；请核查权限及文件名大小写"
+        except (AssertionError, ValueError):
+            self.error = _STRUCTURE_ERROR
+        # Never repair old misplaced markers by deleting style, title or attribute text.
+        if sum(html.count(mark) for mark in _MARKS) != len(self.marks) + self._example_marks:
+            self.error = "index.html 含错位或可疑注入标记，已跳过备份、修改和清理"
+
+    def _offset(self) -> int:
+        line, column = self.getpos()
+        return self._lines[line - 1] + column
+
+    def _reference_text(self) -> str:
+        """只在已确认的托管标签内排除路径；不抹掉模板、其它属性或查询参数中的文件名。"""
+        parts = []
+        start = 0
+        for pos, tag, src in self.hosted_tags:
+            parts.append(unescape(self.html[start:pos]))
+            text = _url_text(unescape(tag))
+            path = src.partition("?")[0].partition("#")[0]
+            if path and text.count(path) == 1:
+                text = text.replace(path, " ", 1)
+            parts.append(text)
+            start = pos + len(tag)
+        parts.append(unescape(self.html[start:]))
+        return _decode_unreserved(_url_text("".join(parts)))
+
+    def handle_data(self, data):
+        if self._raw_tag != "script" or not self._example_script or "<!--" not in data or "<script" in data.lower():
+            return
+        if self._templates:
+            try:
+                json.loads(data)
+            except (ValueError, RecursionError):
+                return  # 不是完整的 JSON 说明，保留错位标记保护。
+        self._example_marks += sum(data.count(mark) for mark in _MARKS)
+
+    def handle_comment(self, data):
+        mark = "<!--" + data + "-->"
+        if not self._templates and mark in _MARKS and self.html.startswith(mark, self._offset()):
+            self.marks[self._offset()] = mark
+
+    def handle_endtag(self, tag):
+        if self._svg_context and self._svg_context[-1] == tag:
+            self._svg_context.pop()
+        if tag == self._raw_tag:
+            self._raw_tag = None
+        elif tag == "template" and self._templates:
+            self._templates -= 1
+        elif not self._templates and tag == "head" and self.head_end is None:
+            self.head_end = self._offset()
+
+    def _in_svg(self) -> bool:
+        return bool(self._svg_context) and self._svg_context[-1] == "svg"
+
+    def handle_startendtag(self, tag, attrs):
+        # A slash does not close non-void text and template elements in HTML.
+        if self._in_svg() and tag in ("title", "style", "script"):
+            super().handle_startendtag(tag, attrs)
+        elif tag in self.CDATA_CONTENT_ELEMENTS or tag == "template":
+            self.error = _STRUCTURE_ERROR
+        else:
+            super().handle_startendtag(tag, attrs)
+
+    def handle_starttag(self, tag, attrs):
+        # foreignObject、desc 的子元素回到 HTML；非空 title 已由解析器按文本处理。
+        if tag == "svg" or (self._in_svg() and tag in ("foreignobject", "desc")):
+            self._svg_context.append(tag)
+        if tag == "template":
+            self._templates += 1
+        elif tag in self.CDATA_CONTENT_ELEMENTS:
+            self._raw_tag = tag
+        elif tag == "plaintext":
+            self.error = _STRUCTURE_ERROR
+        if self._templates and tag != "script":
+            return
+        if tag == "body" and self.body_start is None:
+            self.body_start = self._offset()
+        if tag not in ("script", "base"):
+            return
+        count = len(attrs)
+        attrs = dict(reversed(attrs))  # Browsers use the first occurrence of a duplicate attribute.
+        if tag == "base":
+            if not self._has_base and "href" in attrs:
+                base = _local_path(self._base, _url_text(attrs["href"] or ""))
+                self._has_base = True
+                if base is None:
+                    self.error = "无法确认 index.html 的 <base href> 指向本站，已跳过注入和清理"
+                else:
+                    self._base = base
+            return
+        kind = (attrs.get("type") or "").strip(" \t\r\n\f").lower()
+        svg = self._in_svg()
+        source_attr = ("href" if "href" in attrs else "xlink:href") if svg else "src"
+        # 模板内无 src 的 JSON 可以包含标记示例，但模板脚本绝不算作页面入口。
+        self._example_script = not svg and "src" not in attrs and (not self._templates or kind == "application/json")
+        if self._templates:
+            return
+        if "type" not in attrs and attrs.get("language"):
+            kind = "text/" + attrs["language"].lower()
+        if kind != "module" and ("nomodule" in attrs or (kind and not _JS_MIME.fullmatch(kind))):
+            return
+        src = _url_text(attrs.get(source_attr) or "")
+        if not src or self.error:
+            return
+        path = _local_path(self._base, src)
+        if path is None and _uncertain_entry(self._base, src, self.dist):
+            self.error = "无法确认 index.html 中净化脚本的 src 属于本站，已保留原页和文件；请使用本站根路径"
+            return
+        # 自动块只有 src 和可选的 defer；其它属性、重复属性、内联内容都归用户。
+        if not svg and count == len(attrs) and attrs.keys() <= {"src", "defer"}:
+            pos = self._offset()
+            end = _SCRIPT_END.match(self.html, pos + len(self.get_starttag_text()))
+            if end:
+                self.generated[pos] = (src.partition("?")[0].partition("#")[0], end.end())
+        if path == HOSTED_SCRIPT:
+            self.hosted_tags.append((self._offset(), self.get_starttag_text(), src))
+        elif _root_entry(path, self.dist):
+            self.root_count += 1
+            self.keep.add(SCRIPT_NAME)
+
+    def matches_insertion(self, original: str, snippet: str) -> bool:
+        spans = list(_marker_spans(self.html, self))
+        if len(spans) != 1:
+            return False
+        start, end, mark = spans[0]
+        return (mark == MARK_START and self.html[start:end] == snippet
+                and self.html[:start] + self.html[end:] == original)
 
 
 def is_injected(html: str) -> bool:
-    """index.html 里是否已有**完整且确实是我们的**注入块。
-
-    只判「两个标记都存在」是不够的：标记顺序颠倒、被注释掉的残片、人为跨接首尾，
-    都会让这个函数误报 True，进而让备份逻辑不再刷新（回滚拿到的是脏文件）。
-    """
-    for match in _BLOCK_RE.finditer(html):
-        if _block_inner_ok(match.group(1)):
-            return True
-    return False
+    """只认来源安全、标记配对且包含本代受管标签的完整注入块。"""
+    return any(mark == MARK_START for _, _, mark in _marker_spans(html))
 
 
-def sync(dist_dir: Optional[Path] = None, source: Optional[Path] = None) -> Dict[str, object]:
+def _unmanaged_page(page: _ScriptRefs, report: dict) -> Optional[_ScriptRefs]:
+    """同步和停用都先验证原页及摘除结果，来源或结构不明时不动任何入口。"""
+    if page.error:
+        report["error"] = page.error
+        return None
+    if not page.marks:
+        return page
+    refs = _ScriptRefs(_strip_injection(page.html, page), page.dist)
+    if refs.error or refs.marks:
+        report["error"] = refs.error or "cannot safely strip index.html injection markers"
+        return None
+    return refs
+
+
+def sync(dist_dir: Optional[Path] = None, source: Optional[Path] = None, *, hosted: bool = False) -> Dict[str, object]:
     """同步脚本文件并确保 index.html 里有注入标签。返回执行报告。
 
     与 remove() 互斥：两者都要写同一份 dist，交错执行会留下「块在脚本没了」的 404
     或「卸载后功能还在」的残留（见 _IO_LOCK 的说明）。
     """
     with _IO_LOCK:
-        return _sync(dist_dir, source)
+        return _sync(dist_dir, source, hosted=hosted)
 
 
-def _sync(dist_dir: Optional[Path] = None, source: Optional[Path] = None) -> Dict[str, object]:
+def _sync(dist_dir: Optional[Path], source: Optional[Path], *, hosted: bool) -> Dict[str, object]:
     src = Path(source) if source is not None else SOURCE_SCRIPT
     dist = Path(dist_dir) if dist_dir is not None else find_dist_dir()
     report: Dict[str, object] = {
         "dist": str(dist) if dist else None,
+        "hosted": hosted,
         "script_written": False,
         "injected": False,
         "already": False,
@@ -535,21 +847,6 @@ def _sync(dist_dir: Optional[Path] = None, source: Optional[Path] = None) -> Dic
         report["error"] = "index.html not found in dist"
         return report
 
-    _clean_stale_tmp(dist / SCRIPT_NAME)
-    _clean_stale_tmp(index)
-    target = dist / SCRIPT_NAME
-    try:
-        current = target.read_bytes() if target.is_file() else None
-    except OSError:
-        current = None
-    if current != data:
-        try:
-            _write_bytes(target, data)
-            report["script_written"] = True
-        except OSError as exc:
-            report["error"] = "write script failed: %s" % exc
-            return report
-
     try:
         html, st0, crlf = _load_index(index)
     except OSError as exc:
@@ -559,31 +856,59 @@ def _sync(dist_dir: Optional[Path] = None, source: Optional[Path] = None) -> Dic
         report["error"] = "index.html is not valid UTF-8; refusing to modify it"
         return report
 
+    page = _ScriptRefs(html, dist)
+    refs = _unmanaged_page(page, report)
+    if refs is None:
+        return report
+    stripped = refs.html
+    entries = len(refs.hosted_tags) + refs.root_count
+    if entries:
+        report["manual"] = True
+    if entries > 1:
+        report["error"] = "index.html 有多个手工净化脚本入口，已保留原页和文件；请只保留一个入口"
+        return report
+    if refs.hosted_tags and not hosted:
+        report["error"] = "manual script requires unavailable static hosting: %s" % HOSTED_SCRIPT
+        return report
     script_version = _script_version(data)
     manifest_version = _manifest_version()
     version = script_version or manifest_version
     report["version"] = version
     if script_version and manifest_version and script_version != manifest_version:
-        # 真正决定 ?v= 的是脚本里的版本号；清单落后时浏览器可能还在吃旧脚本，必须可见
+        # 报告脚本和清单差异，不用清单覆盖脚本的版本。
         report["version_mismatch"] = {"script": script_version, "manifest": manifest_version}
 
-    snippet = make_snippet(version)
-    # 已注入且版本号一致才算"无需改动"；版本升级时重写，URL 里带 ?v= 绕开浏览器缓存。
-    # 但只在「恰好一块」时短路：内容相同的块被复制成两份时要顺手清掉多余的。
-    # 旧标记残留时不能短路：那说明页面还在引用 2.x 的脚本，必须走下面的剥除流程。
-    if snippet in html and _count_blocks(html) == 1 and not _has_legacy_mark(html):
-        report["already"] = True
-        _drop_legacy_scripts(dist, html, report)
-        return report
+    # 热重载未必改变清单版本。官方地址按文件内容换缓存键，旧入口保留原 URL 约定。
+    cache_key = hashlib.sha256(data).hexdigest()[:16] if hosted else version
+    snippet = make_snippet(cache_key, hosted=hosted)
+    if report.get("manual"):
+        candidate = refs
+    elif page.matches_insertion(stripped, snippet):
+        # 已有唯一有效块，即使其后另加了其他脚本，也不改变加载顺序。
+        candidate = page
+    else:
+        candidate = _ScriptRefs(_insert_snippet(refs, snippet), dist)
+        if not candidate.matches_insertion(stripped, snippet):
+            report["error"] = "cannot verify a unique reversible injection in index.html"
+            return report
 
-    _backup_index(index, html, report)
-    html = _insert_snippet(_strip_injection(html), snippet)
+    _clean_stale_tmp(dist / SCRIPT_NAME)
+    _clean_stale_tmp(index)
+    if refs.root_count or not hosted:
+        _sync_root_script(dist / SCRIPT_NAME, data, report)
+        if report["error"]:
+            return report
+    if candidate.html == html:
+        report["already"] = True
+        _drop_legacy_scripts(dist, candidate, report)
+        return report
 
     # 写前复核：官方升级是用 UpdateTransaction 整目录 rename 替换 dist 的，
     # 若刚好处在"读完未写回"的窗口，写回去的旧 index.html 会和新的 assets 对不上（白屏）。
     if not _same_stat(index, st0):
         report["error"] = "index.html changed during sync; skipped this round"
         return report
+    _backup_index(index, page, crlf, report)
 
     def _still_same() -> bool:
         return _same_stat(index, st0)
@@ -591,7 +916,7 @@ def _sync(dist_dir: Optional[Path] = None, source: Optional[Path] = None) -> Dic
     try:
         # verify 在 os.replace 前一刻执行：建 tmp + 写文件 + fsync 的这段时间，
         # st0/st1 那次复核看不到，官方升级整目录 rename 落在里面就会被旧内容盖掉。
-        if not _write_bytes(index, _encode_index(html, crlf), verify=_still_same):
+        if not _write_bytes(index, _encode_index(candidate.html, crlf), verify=_still_same):
             report["error"] = "index.html changed during sync; skipped this round"
             return report
         report["injected"] = True
@@ -599,7 +924,7 @@ def _sync(dist_dir: Optional[Path] = None, source: Optional[Path] = None) -> Dic
         report["error"] = "write index.html failed: %s" % exc
     if report["injected"]:
         # 新文档里已没有旧块，旧脚本可以收了；上面的 already 分支同理。
-        _drop_legacy_scripts(dist, html, report)
+        _drop_legacy_scripts(dist, candidate, report)
     return report
 
 
@@ -612,19 +937,20 @@ def remove(dist_dir: Optional[Path] = None) -> Dict[str, object]:
         return _remove(dist_dir)
 
 
-def _index_references(index: Path) -> Optional[bool]:
-    """index.html 是否还引用注入脚本（标记或 script 标签）。
-
-    True=还引用，False=干净，None=读不出来（权限/编码问题），删脚本前必须区分：
-    清理失败就删脚本，页面会永远 404 且插件已停用、没有守护来修。
-    """
+def _index_references(index: Path) -> Tuple[Optional[set[str]], Optional[os.stat_result]]:
+    """引用结论只对这次读取的页面有效，页面不明时不允许删除。"""
     try:
-        html, _, _ = _load_index(index)
+        html, st, _ = _load_index(index)
+    except FileNotFoundError:
+        return set(), None
     except (OSError, ValueError):
-        return None
-    if _has_any_mark(html) or SCRIPT_NAME in html:
-        return True
-    return any(name in html for name in LEGACY_SCRIPT_NAMES)
+        return None, None
+    page = _ScriptRefs(html, index.parent)
+    if page.error:
+        return None, st
+    if page.marks:
+        return {SCRIPT_NAME, *LEGACY_SCRIPT_NAMES}, st
+    return page.keep, st
 
 
 def _remove(dist_dir: Optional[Path] = None) -> Dict[str, object]:
@@ -650,21 +976,27 @@ def _remove(dist_dir: Optional[Path] = None) -> Dict[str, object]:
         except ValueError:
             report["error"] = "index.html is not valid UTF-8; refusing to modify it"
     # 读出来的文档换行已归一化成 \n，清完按原风格写回；没有标记的文件一个字节都不动
-    if html is not None and _has_any_mark(html):
-        cleaned = _strip_injection(html)
+    page = _ScriptRefs(html, dist) if html is not None else None
+    if page is not None and (page.error or page.marks):
+        refs = _unmanaged_page(page, report)
+        if refs is None:
+            return report
+        cleaned = refs.html
         if not _same_stat(index, st0):
             report["error"] = "index.html changed during remove; skipped"
         else:
             try:
-                _write_bytes(index, _encode_index(cleaned, crlf))
-                report["index_cleaned"] = True
+                if _write_bytes(index, _encode_index(cleaned, crlf), verify=lambda: _same_stat(index, st0)):
+                    report["index_cleaned"] = True
+                else:
+                    report["error"] = "index.html changed during remove; skipped"
             except OSError as exc:
                 report["error"] = "clean index.html failed: %s" % exc
 
     # 旧版留下的脚本也一并清掉：改名之后它已无人引用，留着只会让下次排查多一个迷惑项。
     targets = [dist / SCRIPT_NAME] + [dist / name for name in LEGACY_SCRIPT_NAMES]
     # index.html 只读一次：UNC 共享上每读一次都是一次网络往返，而这里最多要查两份脚本
-    refs = _index_references(index) if index.is_file() else False
+    refs, page_stat = _index_references(index)
     unreadable = False
     still_referenced = []
     for target in targets:
@@ -673,12 +1005,12 @@ def _remove(dist_dir: Optional[Path] = None) -> Dict[str, object]:
         if refs is None:
             # 读不出 index 就不知道有没有人在用这份脚本，宁可留着（无害冗余）
             unreadable = True
-        elif refs:
+        elif target.name in refs:
             still_referenced.append(target.name)
         else:
             try:
-                target.unlink()
-                report["script_removed"] = True
+                if _remove_owned(target, report, page_stat):
+                    report["script_removed"] = True
             except OSError as exc:
                 report["error"] = "remove script failed: %s" % exc
     # 汇总而不是一路覆盖：新旧脚本可能一个删掉、一个因为还被引用而保留，

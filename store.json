@@ -3,9 +3,9 @@
     "kira-ai-plugin-store-purifier": {
       "plugin_id": "kira-ai-plugin-store-purifier",
       "display_name": "商店净化",
-      "version": "3.0.2",
+      "version": "3.1.0",
       "author": "sijun",
-      "description": "给插件商店每张卡片加一个「不感兴趣」按钮，点一下立刻隐藏；已标记的插件集中收纳在「不感兴趣插件」页，随时可以恢复。",
+      "description": "自动过滤已安装的插件。点「不感兴趣」并确认即可隐藏，随时可恢复；已安装的插件支持分组、拖动排序和简化显示。",
       "repo": "https://github.com/2skr1996-cloud/kira-ai-plugin-store-purifier",
       "icon": "https://raw.githubusercontent.com/2skr1996-cloud/kira-ai-plugin-store-purifier/main/icon.svg",
       "icon_dark": "https://raw.githubusercontent.com/2skr1996-cloud/kira-ai-plugin-store-purifier/main/icon-dark.svg",
@@ -16,7 +16,7 @@
       "locales": {
         "en": {
           "display_name": "Store Purifier",
-          "description": "Adds a \"Not interested\" button to every plugin card in the store — marked plugins vanish instantly and are collected in a dedicated tab for easy restore."
+          "description": "Keep installed plugins out of the KiraAI store, hide or restore listings, and organize your installed plugins with groups, drag-and-drop sorting and a compact view."
         }
       }
     }

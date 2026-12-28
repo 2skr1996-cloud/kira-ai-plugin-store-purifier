@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="304" viewBox="0 0 1080 304" role="img" aria-labelledby="title desc">
+  <title id="title">商店净化 · 三页功能示意</title>
+  <desc id="desc">插件商店过滤已装项；不感兴趣页恢复隐藏项；插件页按组整理并简化显示。图中使用示例名称，并非界面截图。</desc>
+  <rect width="1080" height="304" rx="22" fill="#101827"/>
+  <g font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" fill="#f5f9ff">
+    <path fill="#22d3ee" d="M32 25h8v8h-8zM42 25h8v8h-8zM32 35h8v8h-8z"/>
+    <path fill="#a3ff2e" d="M42 35h8v8h-8z"/>
+    <text x="63" y="41" font-size="19" font-weight="700">附加功能</text>
+    <text x="1048" y="40" text-anchor="end" font-size="16" fill="#b2c3d9">STORE PURIFIER　/　功能示意</text>
+    <path d="M369 68v204m342-204v204" stroke="#34455e"/>
+    <g transform="translate(32 69)">
+      <path d="M0 4h28v5l-10 11v8l-8 4V20L0 9Z" fill="#22d3ee"/>
+      <text x="44" y="27" font-size="25" font-weight="700">插件商店</text>
+      <text y="64" font-size="19" fill="#c5d3e7">过滤已安装项，发现新插件</text>
+      <rect y="88" width="310" height="118" rx="14" fill="#1c2c43"/>
+      <path d="M20 110h27v23H20z" fill="#22d3ee"/><path d="M26 116h5v5h-5zm10 0h5v5h-5zm-7 9h9v3h-9z" fill="#102034"/>
+      <text x="59" y="129" font-size="20" font-weight="600">天气助手</text>
+      <rect x="20" y="150" width="126" height="38" rx="9" fill="#2c405d"/>
+      <text x="83" y="176" text-anchor="middle" font-size="18">不感兴趣</text>
+      <path d="M154 169h23m-7-7 7 7-7 7" stroke="#91a9c6" fill="none" stroke-width="2"/>
+      <rect x="186" y="150" width="105" height="38" rx="9" fill="#22d3ee"/>
+      <text x="239" y="176" text-anchor="middle" font-size="18" fill="#0a253b" font-weight="700">确认隐藏</text>
+    </g>
+    <g transform="translate(385 69)">
+      <path d="M4 16A12 12 0 1 1 9 26M4 5v11h11" fill="none" stroke="#ffe252" stroke-width="4"/>
+      <text x="44" y="27" font-size="25" font-weight="700">不感兴趣</text>
+      <text y="64" font-size="19" fill="#c5d3e7">找回隐藏项，再决定是否安装</text>
+      <rect y="88" width="310" height="118" rx="14" fill="#1c2c43"/>
+      <path d="M20 110h27v23H20z" fill="#22d3ee"/><path d="M26 116h5v5h-5zm10 0h5v5h-5zm-7 9h9v3h-9z" fill="#102034"/>
+      <text x="59" y="129" font-size="20" font-weight="600">天气助手</text>
+      <text x="290" y="128" text-anchor="end" font-size="16" fill="#bed0ea">详情　评论</text>
+      <rect x="20" y="150" width="270" height="38" rx="9" fill="#ffe252"/>
+      <text x="155" y="176" text-anchor="middle" font-size="18" font-weight="700" fill="#342d0c">恢复并前往商店</text>
+    </g>
+    <g transform="translate(738 69)">
+      <path d="M0 5h11l4 5h15v19H0z" fill="#a3ff2e"/>
+      <text x="44" y="27" font-size="25" font-weight="700">插件</text>
+      <text y="64" font-size="19" fill="#c5d3e7">分组、拖动排序，切换简化显示</text>
+      <rect y="88" width="310" height="118" rx="14" fill="#1c2c43"/>
+      <path d="M20 116h14l-7 8z" fill="#a3ff2e"/>
+      <text x="44" y="127" font-size="19" font-weight="600">常用工具</text>
+      <text x="290" y="127" text-anchor="end" font-size="16" fill="#a3ff2e">分组管理</text>
+      <rect x="19" y="143" width="272" height="47" rx="8" fill="#2c405d"/>
+      <path d="M19 151q0-8 8-8h15l-23 23Z" fill="#a3ff2e"/>
+      <text x="46" y="174" font-size="18">商店净化</text>
+      <rect x="231" y="155" width="44" height="23" rx="11.5" fill="#a3ff2e"/><circle cx="263" cy="166.5" r="8" fill="#12263b"/>
+    </g>
+  </g>
+</svg>
