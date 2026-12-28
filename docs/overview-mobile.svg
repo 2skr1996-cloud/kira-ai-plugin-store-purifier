@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="337" viewBox="0 0 360 337" role="img" aria-labelledby="title desc">
+  <title id="title">商店净化 · 三页功能示意</title>
+  <desc id="desc">在插件商店隐藏插件，从不感兴趣页恢复，或在插件页分组和切换简化显示。</desc>
+  <rect width="360" height="337" rx="16" fill="#101827"/>
+  <g font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" fill="#f5f9ff">
+    <path fill="#22d3ee" d="M18 17h7v7h-7zM27 17h7v7h-7zM18 26h7v7h-7z"/>
+    <path fill="#a3ff2e" d="M27 26h7v7h-7z"/>
+    <text x="44" y="31" font-size="16" font-weight="700">附加功能</text>
+    <text x="342" y="30" text-anchor="end" font-size="13" fill="#b2c3d9">STORE PURIFIER　/　功能示意</text>
+    <g transform="translate(12 45)">
+      <rect width="336" height="85" rx="12" fill="#1c2c43"/>
+      <g transform="translate(14 13)" color="#22d3ee" fill="#22d3ee"><path d="M0 1h24v5l-9 10v7l-6 3V16L0 6Z"/></g>
+      <text x="50" y="30" font-weight="700" font-size="18">插件商店</text>
+      <text x="321" y="29" text-anchor="end" font-size="15" fill="#c5d3e7">只看还没安装的插件</text>
+      <rect x="14" y="43" width="140" height="31" rx="7" fill="#2c405d"/>
+      <text x="84" y="64" text-anchor="middle" font-size="16">不感兴趣</text>
+      <path d="M160 58h16m-6-6 6 6-6 6" fill="none" stroke="#91a9c6" stroke-width="2"/>
+      <rect x="182" y="43" width="140" height="31" rx="7" fill="#22d3ee"/>
+      <text x="252" y="64" text-anchor="middle" font-size="16" font-weight="700" fill="#102034">确认隐藏</text>
+    </g>
+    <g transform="translate(12 140)">
+      <rect width="336" height="85" rx="12" fill="#1c2c43"/>
+      <g transform="translate(14 13)" color="#ffe252" fill="#ffe252"><path d="M3 12A10 10 0 1 1 7 21M3 2v10h10" stroke="currentColor" stroke-width="3.5" fill="none"/></g>
+      <text x="50" y="30" font-weight="700" font-size="18">不感兴趣</text>
+      <text x="321" y="29" text-anchor="end" font-size="15" fill="#c5d3e7">找回插件，安装前再确认</text>
+      <rect x="14" y="43" width="140" height="31" rx="7" fill="#2c405d"/>
+      <text x="84" y="64" text-anchor="middle" font-size="16">取消不感兴趣</text>
+      <rect x="182" y="43" width="140" height="31" rx="7" fill="#ffe252"/>
+      <text x="252" y="64" text-anchor="middle" font-size="16" font-weight="700" fill="#102034">恢复并前往商店</text>
+    </g>
+    <g transform="translate(12 235)">
+      <rect width="336" height="85" rx="12" fill="#1c2c43"/>
+      <g transform="translate(14 13)" color="#a3ff2e" fill="#a3ff2e"><path d="M0 3h10l4 4h12v17H0z"/></g>
+      <text x="50" y="30" font-weight="700" font-size="18">插件</text>
+      <text x="321" y="29" text-anchor="end" font-size="15" fill="#c5d3e7">整理已安装的插件</text>
+      <rect x="14" y="43" width="140" height="31" rx="7" fill="#2c405d"/>
+      <text x="84" y="64" text-anchor="middle" font-size="16">分组管理</text>
+      <rect x="182" y="43" width="140" height="31" rx="7" fill="#a3ff2e"/>
+      <text x="252" y="64" text-anchor="middle" font-size="16" font-weight="700" fill="#102034">简化显示</text>
+    </g>
+  </g>
+</svg>
